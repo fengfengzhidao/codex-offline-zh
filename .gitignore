@@ -1,0 +1,11 @@
+# Built binaries
+codex-offline-zh
+codex-offline-zh.exe
+*.exe
+dist/
+
+# Backups and temporary files
+*.bak*
+*.log
+.DS_Store
+Thumbs.db
