@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/storage"
 )
 
 const (
@@ -204,7 +206,7 @@ func backupDir(src string) (string, error) {
 		}
 		in, err := os.Open(filepath.Join(src, e.Name()))
 		if err != nil {
-			continue
+			return "", err
 		}
 		out, err := os.Create(filepath.Join(dst, e.Name()))
 		if err != nil {
@@ -299,7 +301,27 @@ func buildOrPatchEvaluationValue(existingRaw string, stableID string, nowMs int6
 	return string(outerBytes), nil
 }
 
+// Keep the same exclusive lock from backup through the last write.
+func openCache(path string, timeout time.Duration) (storage.Storage, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		store, err := storage.OpenFile(path, false)
+		if err == nil || !lockBusy(err) || !time.Now().Before(deadline) {
+			return store, err
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
 func patchLevelDB(dbPath string, doBackup bool) error {
+	store, err := openCache(dbPath, 10*time.Second)
+	if err != nil {
+		return fmt.Errorf("无法打开 Codex 缓存数据库，请检查占用或权限：%w", err)
+	}
+	defer store.Close()
 	if doBackup {
 		bak, err := backupDir(dbPath)
 		if err != nil {
@@ -308,7 +330,7 @@ func patchLevelDB(dbPath string, doBackup bool) error {
 		fmt.Printf("[信息] 已备份原缓存目录到: %s\n", bak)
 	}
 
-	db, err := leveldb.OpenFile(dbPath, nil)
+	db, err := leveldb.Open(store, nil)
 	if err != nil {
 		return fmt.Errorf("无法打开 Codex 缓存数据库（请先彻底退出 Codex 客户端，包括右下角托盘图标）: %w", err)
 	}
@@ -446,6 +468,7 @@ func waitBeforeExit(noPause bool) {
 func main() {
 	dbFlag := flag.String("db", "", "手动指定 Codex Local Storage 的 leveldb 目录路径")
 	noBackup := flag.Bool("no-backup", false, "跳过写入前备份")
+	manual := flag.Bool("manual", false, "手动关闭和启动 Codex，跳过进程检测")
 	noPause := flag.Bool("no-pause", false, "执行完毕后不等待回车直接退出")
 	flag.Parse()
 
@@ -457,37 +480,36 @@ func main() {
 	fmt.Println()
 
 	var targets []string
-	if *dbFlag != "" {
+	reader := bufio.NewReader(os.Stdin)
+	var app *desktop
+	switch {
+	case *dbFlag != "":
 		targets = []string{*dbFlag}
-	} else {
+	case runtime.GOOS == "windows" && !*manual && !*noPause:
+		var err error
+		targets, app, err = prepareWindows(reader, detectDesktop, readyCaches, 60*time.Second)
+		if err != nil {
+			fmt.Println("[提示]", err)
+			waitBeforeExit(*noPause)
+			os.Exit(1)
+		}
+	default:
 		targets = findCodexLevelDBPaths()
 	}
-
 	if len(targets) == 0 {
 		fmt.Println("[错误] 未自动找到 Codex 的 Local Storage 目录。")
-		fmt.Println("请先启动一次 Codex 再完全退出，或使用 --db 参数手动指定 leveldb 路径。")
+		fmt.Println("请先安装并启动一次 Codex 再完全退出，或使用 --db 参数手动指定 leveldb 路径。")
 		waitBeforeExit(*noPause)
 		os.Exit(1)
 	}
-
-	successCount := 0
-	for _, p := range targets {
-		fmt.Printf("[目标] %s\n", p)
-		if err := patchLevelDB(p, !*noBackup); err != nil {
-			fmt.Printf("[失败] %v\n", err)
-		} else {
-			successCount++
-		}
-	}
-
-	fmt.Println()
-	if successCount > 0 {
-		fmt.Println("激活完成！现在重新打开 Codex，界面将离线加载简体中文。")
-		fmt.Println("提示：如果系统语言不是中文，打开后可在 Settings -> Language 中手动切换为「简体中文」。")
-	} else {
-		fmt.Println("未能完成激活，请确认已完全关闭 Codex（包括右下角托盘图标）后重试。")
+	if err := activate(targets, app, reader, func(path string) error { return patchLevelDB(path, !*noBackup) }); err != nil {
+		fmt.Println("[提示]", err)
 		waitBeforeExit(*noPause)
 		os.Exit(1)
+	}
+	fmt.Println("激活完成！如果界面仍为英文，请在 Settings → Language 中选择「简体中文」。")
+	if app == nil {
+		fmt.Println("请打开或重新启动 Codex。")
 	}
 	waitBeforeExit(*noPause)
 }
